@@ -13,8 +13,8 @@ st.set_page_config(
     layout="wide"
 )
 
-MODEL_PATH = "models/xgboost_model.pkl"
-PREPROCESSOR_PATH = "models/preprocessor.pkl"
+MODEL_PATH = "xgboost_model.pkl"
+PREPROCESSOR_PATH = "preprocessor.pkl"
 
 DRIVE_FILE_ID = "1AISQkoxWQhrd9wuPuL7PZjyIPXyEnPDX"
 DEMO_DATA_PATH = "/tmp/sentinel_aml_demo.csv.gz"
