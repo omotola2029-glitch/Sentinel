@@ -1,11 +1,11 @@
 
+import json
 import os
-import io
+
+import gdown
 import joblib
 import pandas as pd
 import streamlit as st
-
-from scipy.sparse import load_npz
 
 
 st.set_page_config(
@@ -13,18 +13,14 @@ st.set_page_config(
     layout="wide"
 )
 
-st.title("Sentinel AML")
-st.subheader("Anti-Money Laundering Analytics and Transaction Monitoring")
-
-st.write(
-    "A machine learning-based system for customer activity analysis, "
-    "transaction monitoring and suspicious account network identification."
-)
-
-
 MODEL_PATH = "models/xgboost_model.pkl"
 PREPROCESSOR_PATH = "models/preprocessor.pkl"
-DATA_PATH = "data/processed/sentinel_aml_processed.csv.gz"
+
+DRIVE_FILE_ID = "1AISQkoxWQhrd9wuPuL7PZjyIPXyEnPDX"
+DEMO_DATA_PATH = "/tmp/sentinel_aml_demo.csv.gz"
+
+MAX_ROWS = 200000
+BATCH_SIZE = 10000
 
 FEATURES = [
     "Amount Received",
@@ -36,648 +32,818 @@ FEATURES = [
     "Receiving Currency"
 ]
 
-THRESHOLD = 0.99
-
-
-@st.cache_resource
-def load_model(model_bytes):
-    return joblib.load(io.BytesIO(model_bytes))
-
-
-@st.cache_resource
-def load_preprocessor(preprocessor_bytes):
-    return joblib.load(io.BytesIO(preprocessor_bytes))
-
-
-@st.cache_data
-def load_transactions(data_bytes):
-    data = pd.read_csv(
-        io.BytesIO(data_bytes),
-        compression="gzip"
-    )
-
-    data["Timestamp"] = pd.to_datetime(
-        data["Timestamp"],
-        errors="coerce"
-    )
-
-    return data
-
-
-st.sidebar.header("Data and model files")
-
-data_file = st.sidebar.file_uploader(
-    "Upload processed transaction data",
-    type=["gz"]
-)
-
-model_file = st.sidebar.file_uploader(
-    "Upload trained XGBoost model",
-    type=["pkl"]
-)
-
-preprocessor_file = st.sidebar.file_uploader(
-    "Upload fitted preprocessor",
-    type=["pkl"]
-)
-
-st.sidebar.divider()
-
-threshold = st.sidebar.slider(
-    "Alert threshold",
-    min_value=0.50,
-    max_value=0.99,
-    value=THRESHOLD,
-    step=0.01
-)
-
-
-model_bytes = None
-preprocessor_bytes = None
-
-if model_file is not None:
-    model_bytes = model_file.getvalue()
-elif os.path.exists(MODEL_PATH):
-    with open(MODEL_PATH, "rb") as file:
-        model_bytes = file.read()
-
-if preprocessor_file is not None:
-    preprocessor_bytes = preprocessor_file.getvalue()
-elif os.path.exists(PREPROCESSOR_PATH):
-    with open(PREPROCESSOR_PATH, "rb") as file:
-        preprocessor_bytes = file.read()
-
-if model_bytes is None or preprocessor_bytes is None:
-    st.info(
-        "Upload your trained XGBoost model and fitted preprocessor "
-        "using the sidebar to continue."
-    )
-    st.stop()
-
-try:
-    model = load_model(model_bytes)
-    preprocessor = load_preprocessor(preprocessor_bytes)
-
-except Exception as error:
-    st.error(f"Unable to load model files: {error}")
-    st.stop()
-
-
-if data_file is not None:
-    data_bytes = data_file.getvalue()
-elif os.path.exists(DATA_PATH):
-    with open(DATA_PATH, "rb") as file:
-        data_bytes = file.read()
-else:
-    data_bytes = None
-
-if data_bytes is None:
-    st.info(
-        "Upload the processed transaction dataset "
-        "to begin exploring the dashboard."
-    )
-    st.stop()
-
-try:
-    transactions = load_transactions(data_bytes)
-
-except Exception as error:
-    st.error(f"Unable to load transaction data: {error}")
-    st.stop()
-
-
-required_columns = [
-    "Timestamp",
-    "From Bank",
-    "Account",
-    "To Bank",
-    "Account.1",
-    "Amount Received",
-    "Receiving Currency",
-    "Amount Paid",
-    "Payment Currency",
-    "Payment Format",
-    "Transaction Hour",
-    "Transaction Day"
-]
-
-missing_columns = [
-    column for column in required_columns
-    if column not in transactions.columns
-]
-
-if missing_columns:
-    st.error(f"Missing required columns: {missing_columns}")
-    st.stop()
-
-
-transactions = transactions.copy()
-
-for column in [
+NUMERIC_FEATURES = [
     "Amount Received",
     "Amount Paid",
     "Transaction Hour",
     "Transaction Day"
-]:
-    transactions[column] = pd.to_numeric(
-        transactions[column],
-        errors="coerce"
-    )
-
-transactions = transactions.dropna(
-    subset=FEATURES
-).copy()
-
-transactions["Sender"] = (
-    transactions["From Bank"].astype(str)
-    + "_"
-    + transactions["Account"].astype(str)
-)
-
-transactions["Receiver"] = (
-    transactions["To Bank"].astype(str)
-    + "_"
-    + transactions["Account.1"].astype(str)
-)
+]
 
 
-@st.cache_data
-def predict_transactions(data_bytes, model_bytes, preprocessor_bytes, selected_threshold):
-    data = pd.read_csv(
-        io.BytesIO(data_bytes),
-        compression="gzip"
-    )
+@st.cache_resource
+def load_models():
+    model = joblib.load(MODEL_PATH)
+    preprocessor = joblib.load(PREPROCESSOR_PATH)
+    return model, preprocessor
 
-    data["Timestamp"] = pd.to_datetime(
-        data["Timestamp"],
-        errors="coerce"
-    )
 
-    for column in [
-        "Amount Received",
-        "Amount Paid",
-        "Transaction Hour",
-        "Transaction Day"
-    ]:
-        data[column] = pd.to_numeric(
-            data[column],
-            errors="coerce"
+def download_demo_dataset():
+    if not os.path.exists(DEMO_DATA_PATH):
+        result = gdown.download(
+            id=DRIVE_FILE_ID,
+            output=DEMO_DATA_PATH,
+            quiet=False
         )
 
-    data = data.dropna(subset=FEATURES).copy()
+        if result is None:
+            raise RuntimeError("The demonstration dataset could not be downloaded.")
 
-    model = joblib.load(io.BytesIO(model_bytes))
-    preprocessor = joblib.load(io.BytesIO(preprocessor_bytes))
+    return DEMO_DATA_PATH
 
-    probabilities = []
 
-    batch_size = 50000
+def select_column(label, columns, key):
+    options = ["Not available"] + list(columns)
 
-    for start in range(0, len(data), batch_size):
-        batch = data.iloc[start:start + batch_size]
-
-        X_batch = batch[FEATURES]
-
-        X_processed = preprocessor.transform(X_batch)
-
-        batch_probabilities = model.predict_proba(
-            X_processed
-        )[:, 1]
-
-        probabilities.extend(batch_probabilities)
-
-    data["Risk Score"] = probabilities
-
-    data["Alert"] = (
-        data["Risk Score"] >= selected_threshold
+    selected = st.selectbox(
+        label,
+        options,
+        key=key
     )
 
-    data["Alert Status"] = data["Alert"].map({
-        True: "Flagged for review",
+    if selected == "Not available":
+        return None
+
+    return selected
+
+
+def prepare_transactions(raw, mapping):
+    prepared = pd.DataFrame(index=raw.index)
+
+    prepared["Amount Received"] = pd.to_numeric(
+        raw[mapping["Amount Received"]],
+        errors="coerce"
+    )
+
+    prepared["Amount Paid"] = pd.to_numeric(
+        raw[mapping["Amount Paid"]],
+        errors="coerce"
+    )
+
+    prepared["Payment Format"] = (
+        raw[mapping["Payment Format"]]
+        .fillna("Unknown")
+        .astype(str)
+    )
+
+    prepared["Payment Currency"] = (
+        raw[mapping["Payment Currency"]]
+        .fillna("Unknown")
+        .astype(str)
+    )
+
+    prepared["Receiving Currency"] = (
+        raw[mapping["Receiving Currency"]]
+        .fillna("Unknown")
+        .astype(str)
+    )
+
+    if mapping["Transaction Hour"]:
+        prepared["Transaction Hour"] = pd.to_numeric(
+            raw[mapping["Transaction Hour"]],
+            errors="coerce"
+        )
+    elif mapping["Timestamp"]:
+        timestamps = pd.to_datetime(
+            raw[mapping["Timestamp"]],
+            errors="coerce"
+        )
+        prepared["Transaction Hour"] = timestamps.dt.hour
+    else:
+        prepared["Transaction Hour"] = 0
+
+    if mapping["Transaction Day"]:
+        prepared["Transaction Day"] = pd.to_numeric(
+            raw[mapping["Transaction Day"]],
+            errors="coerce"
+        )
+    elif mapping["Timestamp"]:
+        timestamps = pd.to_datetime(
+            raw[mapping["Timestamp"]],
+            errors="coerce"
+        )
+        prepared["Transaction Day"] = timestamps.dt.day
+    else:
+        prepared["Transaction Day"] = 0
+
+    return prepared
+
+
+def create_account_key(bank, account):
+    bank = bank.fillna("Unknown").astype(str)
+    account = account.fillna("Unknown").astype(str)
+
+    return bank + "_" + account
+
+
+def analyse_transactions(raw, prepared, model, preprocessor, threshold):
+    valid_mask = prepared[NUMERIC_FEATURES].notna().all(axis=1)
+
+    valid_raw = raw.loc[valid_mask].copy()
+    valid_features = prepared.loc[valid_mask].copy()
+
+    if valid_features.empty:
+        raise ValueError(
+            "No valid transactions remain after data preparation."
+        )
+
+    risk_scores = []
+
+    for start in range(0, len(valid_features), BATCH_SIZE):
+        end = start + BATCH_SIZE
+
+        batch = valid_features.iloc[start:end]
+
+        processed = preprocessor.transform(batch[FEATURES])
+
+        probabilities = model.predict_proba(processed)[:, 1]
+
+        risk_scores.extend(probabilities.tolist())
+
+    results = valid_raw.copy()
+
+    results["Risk Score"] = risk_scores
+
+    results["Alert Status"] = (
+        results["Risk Score"] >= threshold
+    ).map({
+        True: "Flagged",
         False: "Not flagged"
     })
 
-    return data
+    return results
 
 
-with st.spinner("Analysing transaction activity..."):
-    try:
-        predicted_data = predict_transactions(
-            data_bytes,
-            model_bytes,
-            preprocessor_bytes,
-            threshold
+def create_customer_profiles(results, mapping):
+    sender_bank = mapping["From Bank"]
+    sender_account = mapping["Sender Account"]
+    receiver_bank = mapping["To Bank"]
+    receiver_account = mapping["Receiver Account"]
+
+    if not sender_account or not receiver_account:
+        return pd.DataFrame()
+
+    if sender_bank:
+        results["Sender ID"] = create_account_key(
+            results[sender_bank],
+            results[sender_account]
         )
+    else:
+        results["Sender ID"] = results[sender_account].astype(str)
 
-    except Exception as error:
-        st.error(f"Transaction analysis failed: {error}")
-        st.stop()
+    if receiver_bank:
+        results["Receiver ID"] = create_account_key(
+            results[receiver_bank],
+            results[receiver_account]
+        )
+    else:
+        results["Receiver ID"] = results[receiver_account].astype(str)
 
-
-page = st.sidebar.radio(
-    "Dashboard navigation",
-    [
-        "Overview",
-        "Customer profiling",
-        "Transaction monitoring",
-        "Network analysis",
-        "Model information"
-    ]
-)
-
-
-if page == "Overview":
-
-    st.header("Overview")
-
-    total_transactions = len(predicted_data)
-
-    total_accounts = pd.concat([
-        predicted_data["Sender"],
-        predicted_data["Receiver"]
-    ]).nunique()
-
-    flagged = predicted_data[
-        predicted_data["Alert"]
-    ]
-
-    total_flagged = len(flagged)
-
-    flag_rate = (
-        total_flagged / total_transactions * 100
-        if total_transactions else 0
+    outgoing = results.groupby("Sender ID").size().rename(
+        "Outgoing Transactions"
     )
 
-    col1, col2, col3, col4 = st.columns(4)
-
-    col1.metric(
-        "Transactions analysed",
-        f"{total_transactions:,}"
+    incoming = results.groupby("Receiver ID").size().rename(
+        "Incoming Transactions"
     )
 
-    col2.metric(
-        "Accounts identified",
-        f"{total_accounts:,}"
-    )
-
-    col3.metric(
-        "Transactions flagged",
-        f"{total_flagged:,}"
-    )
-
-    col4.metric(
-        "Flag rate",
-        f"{flag_rate:.2f}%"
-    )
-
-    st.divider()
-
-    st.subheader("Transaction activity")
-
-    daily_activity = (
-        predicted_data.dropna(subset=["Timestamp"])
-        .groupby(predicted_data["Timestamp"].dt.date)
-        .size()
-    )
-
-    st.line_chart(
-        daily_activity,
-        x_label="Date",
-        y_label="Number of transactions"
-    )
-
-    st.subheader("Payment format distribution")
-
-    payment_distribution = (
-        predicted_data["Payment Format"].value_counts()
-    )
-
-    st.bar_chart(payment_distribution)
-
-    st.subheader("Flagged transactions")
-
-    st.dataframe(
-        flagged[
-            [
-                "Timestamp",
-                "From Bank",
-                "Account",
-                "To Bank",
-                "Account.1",
-                "Amount Received",
-                "Receiving Currency",
-                "Risk Score"
-            ]
-        ].head(20),
-        hide_index=True
-    )
-
-
-elif page == "Customer profiling":
-
-    st.header("Customer profiling")
-
-    st.write(
-        "Examine account activity through incoming and outgoing "
-        "transaction patterns."
-    )
-
-    outgoing = (
-        predicted_data.groupby("Sender")
-        .size()
-        .reset_index(name="Outgoing Transactions")
-        .rename(columns={"Sender": "Account"})
-    )
-
-    incoming = (
-        predicted_data.groupby("Receiver")
-        .size()
-        .reset_index(name="Incoming Transactions")
-        .rename(columns={"Receiver": "Account"})
-    )
-
-    customer_profiles = outgoing.merge(
-        incoming,
-        on="Account",
-        how="outer"
+    profiles = pd.concat(
+        [outgoing, incoming],
+        axis=1
     ).fillna(0)
 
-    customer_profiles["Total Transactions"] = (
-        customer_profiles["Outgoing Transactions"]
-        + customer_profiles["Incoming Transactions"]
+    profiles["Total Transactions"] = (
+        profiles["Outgoing Transactions"] +
+        profiles["Incoming Transactions"]
     )
 
-    customer_profiles = customer_profiles.sort_values(
+    return profiles.sort_values(
         "Total Transactions",
         ascending=False
     )
 
-    search_account = st.text_input("Search account")
 
-    if search_account:
-        customer_profiles = customer_profiles[
-            customer_profiles["Account"].str.contains(
-                search_account,
-                case=False,
-                na=False
-            )
-        ]
+def create_network_graph(alerts, mapping):
+    sender_account = mapping["Sender Account"]
+    receiver_account = mapping["Receiver Account"]
 
-    st.dataframe(
-        customer_profiles.head(100),
-        hide_index=True
-    )
+    if not sender_account or not receiver_account:
+        return None, pd.DataFrame()
 
-    st.subheader("Most active accounts")
+    connections = alerts.copy()
 
-    st.bar_chart(
-        customer_profiles.head(10).set_index("Account")[
-            "Total Transactions"
-        ]
-    )
+    connections["Sender"] = connections[sender_account].astype(str)
+    connections["Receiver"] = connections[receiver_account].astype(str)
 
-    st.caption(
-        "High transaction activity is not automatically suspicious. "
-        "These figures are behavioural indicators for further review."
-    )
-
-
-elif page == "Transaction monitoring":
-
-    st.header("Transaction monitoring")
-
-    flagged = predicted_data[
-        predicted_data["Alert"]
-    ].copy()
-
-    col1, col2 = st.columns(2)
-
-    col1.metric(
-        "Flagged transactions",
-        f"{len(flagged):,}"
-    )
-
-    col2.metric(
-        "Alert threshold",
-        f"{threshold:.2f}"
-    )
-
-    st.subheader("Filter flagged transactions")
-
-    if not flagged.empty:
-
-        payment_formats = sorted(
-            flagged["Payment Format"].dropna().unique()
+    if mapping["From Bank"]:
+        connections["Sender"] = (
+            connections[mapping["From Bank"]].astype(str)
+            + "_"
+            + connections["Sender"]
         )
 
-        selected_formats = st.multiselect(
-            "Payment format",
-            payment_formats,
-            default=payment_formats
+    if mapping["To Bank"]:
+        connections["Receiver"] = (
+            connections[mapping["To Bank"]].astype(str)
+            + "_"
+            + connections["Receiver"]
         )
 
-        filtered_alerts = flagged[
-            flagged["Payment Format"].isin(selected_formats)
-        ]
-
-        st.dataframe(
-            filtered_alerts[
-                [
-                    "Timestamp",
-                    "From Bank",
-                    "Account",
-                    "To Bank",
-                    "Account.1",
-                    "Amount Received",
-                    "Receiving Currency",
-                    "Payment Format",
-                    "Risk Score",
-                    "Alert Status"
-                ]
-            ].sort_values(
-                "Risk Score",
-                ascending=False
-            ),
-            hide_index=True
-        )
-
-        download_data = filtered_alerts.to_csv(
-            index=False
-        ).encode("utf-8")
-
-        st.download_button(
-            "Download flagged transactions",
-            data=download_data,
-            file_name="sentinel_aml_alerts.csv",
-            mime="text/csv"
-        )
-
-    else:
-        st.info(
-            "No transactions met the selected alert threshold."
-        )
-
-    st.caption(
-        "A flagged transaction is a model-generated alert, "
-        "not confirmation of money laundering."
+    connection_table = (
+        connections.groupby(["Sender", "Receiver"])
+        .size()
+        .reset_index(name="Flagged Transactions")
+        .sort_values("Flagged Transactions", ascending=False)
     )
 
+    graph_data = connection_table.head(15)
 
-elif page == "Network analysis":
+    if graph_data.empty:
+        return None, connection_table
 
-    st.header("Network analysis")
+    graph = ["digraph {"]
+    graph.append("rankdir=LR;")
+    graph.append('node [shape=box, style="rounded"];')
+
+    for _, row in graph_data.iterrows():
+        sender = json.dumps(str(row["Sender"]))
+        receiver = json.dumps(str(row["Receiver"]))
+        count = int(row["Flagged Transactions"])
+
+        graph.append(
+            f"{sender} -> {receiver} [label={json.dumps(str(count))}];"
+        )
+
+    graph.append("}")
+
+    return "\n".join(graph), connection_table
+
+
+def main():
+    st.title("Sentinel AML")
 
     st.write(
-        "Explore connections between accounts involved in flagged transactions."
+        "An AML analytics platform for transaction monitoring, "
+        "customer risk profiling and suspicious account connections."
     )
 
-    network_data = predicted_data[
-        predicted_data["Alert"]
-    ].copy()
+    if not os.path.exists(MODEL_PATH):
+        st.error("The XGBoost model was not found in the models folder.")
+        st.stop()
 
-    if not network_data.empty:
+    if not os.path.exists(PREPROCESSOR_PATH):
+        st.error("The model preprocessor was not found in the models folder.")
+        st.stop()
 
-        account_connections = (
-            network_data.groupby(["Sender", "Receiver"])
-            .size()
-            .reset_index(name="Flagged Transactions")
-            .sort_values(
-                "Flagged Transactions",
-                ascending=False
-            )
-        )
+    model, preprocessor = load_models()
 
-        st.subheader("Flagged account connections")
+    st.sidebar.header("Data")
 
-        st.dataframe(
-            account_connections.head(50),
-            hide_index=True
-        )
-
-        sender_counts = (
-            network_data["Sender"]
-            .value_counts()
-            .rename("Outgoing flagged transactions")
-        )
-
-        receiver_counts = (
-            network_data["Receiver"]
-            .value_counts()
-            .rename("Incoming flagged transactions")
-        )
-
-        network_summary = pd.concat(
-            [sender_counts, receiver_counts],
-            axis=1
-        ).fillna(0)
-
-        network_summary["Total flagged transactions"] = (
-            network_summary["Outgoing flagged transactions"]
-            + network_summary["Incoming flagged transactions"]
-        )
-
-        network_summary = network_summary.sort_values(
-            "Total flagged transactions",
-            ascending=False
-        )
-
-        st.subheader("Accounts appearing most frequently in alerts")
-
-        st.dataframe(
-            network_summary.head(30),
-            hide_index=True
-        )
-
-    else:
-        st.info(
-            "No flagged transactions are currently available for network analysis."
-        )
-
-    st.caption(
-        "Repeated account connections are indicators for further investigation. "
-        "They do not establish criminal relationships."
-    )
-
-
-elif page == "Model information":
-
-    st.header("Model information")
-
-    st.write(
-        "Sentinel AML uses an XGBoost classification model trained "
-        "on the IBM synthetic AML transaction dataset."
-    )
-
-    st.subheader("Evaluation results")
-
-    evaluation_metrics = pd.DataFrame({
-        "Metric": [
-            "Precision",
-            "Recall",
-            "F1-score",
-            "PR-AUC",
-            "ROC-AUC"
-        ],
-        "Value": [
-            0.6552,
-            0.1469,
-            0.2399,
-            0.2256,
-            0.93
-        ]
-    })
-
-    st.dataframe(
-        evaluation_metrics,
-        hide_index=True
-    )
-
-    st.subheader("Confusion matrix")
-
-    confusion_results = pd.DataFrame(
+    data_mode = st.sidebar.radio(
+        "Choose a data source",
         [
-            [1014554, 80],
-            [883, 152]
-        ],
-        index=[
-            "Actual legitimate",
-            "Actual laundering"
-        ],
-        columns=[
-            "Predicted legitimate",
-            "Predicted laundering"
+            "Upload a dataset",
+            "IBM demonstration dataset"
         ]
     )
 
-    st.dataframe(confusion_results)
+    raw = None
 
-    st.subheader("Model configuration")
+    if data_mode == "Upload a dataset":
+        uploaded_file = st.sidebar.file_uploader(
+            "Upload transaction data",
+            type=["csv", "gz"]
+        )
 
-    st.write("Algorithm: XGBoost Classifier")
-    st.write("Number of input features:", len(FEATURES))
-    st.write("Evaluation threshold: 0.99")
-    st.write("Training approach: Imbalanced classification")
-    st.write("Evaluation approach: Reused stratified holdout")
+        if uploaded_file is None:
+            st.info(
+                "Upload a CSV or compressed CSV file to begin."
+            )
+            st.stop()
 
-    st.subheader("Limitations")
+        try:
+            raw = pd.read_csv(
+                uploaded_file,
+                compression="infer",
+                nrows=MAX_ROWS
+            )
+        except Exception as error:
+            st.error(f"Unable to read the uploaded dataset: {error}")
+            st.stop()
 
-    st.markdown("""
-    - The dataset is synthetic and does not represent actual bank customers.
-    - The model uses transaction behaviour rather than complete KYC information.
-    - The selected threshold prioritises precision over recall.
-    - Some suspicious transactions may not be detected.
-    - Transaction amounts are not converted into a common currency.
-    - Model alerts require human review and do not establish financial crime.
-    """)
+    else:
+        st.info(
+            "The demonstration dataset is downloaded from Google Drive. "
+            "The application will load up to 200,000 rows for this session."
+        )
 
-    st.caption(
-        "The displayed evaluation metrics are from the recorded test evaluation. "
-        "Changing the dashboard threshold does not recalculate these metrics."
+        try:
+            with st.spinner("Downloading the demonstration dataset..."):
+                demo_path = download_demo_dataset()
+
+            raw = pd.read_csv(
+                demo_path,
+                compression="gzip",
+                nrows=MAX_ROWS
+            )
+
+        except Exception as error:
+            st.error(f"Unable to load the demonstration dataset: {error}")
+            st.stop()
+
+    raw.columns = raw.columns.astype(str)
+
+    if raw.empty:
+        st.error("The selected dataset contains no records.")
+        st.stop()
+
+    st.sidebar.success(
+        f"{len(raw):,} rows loaded"
+    )
+
+    st.sidebar.header("Column Mapping")
+
+    st.write("### Match your dataset columns")
+
+    st.write(
+        "Select the columns that correspond to the transaction "
+        "information required by the model. Column names do not "
+        "have to match the IBM dataset."
+    )
+
+    columns = raw.columns.tolist()
+
+    with st.expander("Configure dataset columns", expanded=True):
+        col1, col2 = st.columns(2)
+
+        with col1:
+            amount_received = select_column(
+                "Incoming transaction amount",
+                columns,
+                "amount_received"
+            )
+
+            amount_paid = select_column(
+                "Outgoing transaction amount",
+                columns,
+                "amount_paid"
+            )
+
+            payment_format = select_column(
+                "Payment method",
+                columns,
+                "payment_format"
+            )
+
+            payment_currency = select_column(
+                "Payment currency",
+                columns,
+                "payment_currency"
+            )
+
+            receiving_currency = select_column(
+                "Receiving currency",
+                columns,
+                "receiving_currency"
+            )
+
+        with col2:
+            timestamp = select_column(
+                "Transaction date or timestamp",
+                columns,
+                "timestamp"
+            )
+
+            transaction_hour = select_column(
+                "Transaction hour (optional)",
+                columns,
+                "transaction_hour"
+            )
+
+            transaction_day = select_column(
+                "Transaction day (optional)",
+                columns,
+                "transaction_day"
+            )
+
+            sender_account = select_column(
+                "Sender account number",
+                columns,
+                "sender_account"
+            )
+
+            receiver_account = select_column(
+                "Receiver account number",
+                columns,
+                "receiver_account"
+            )
+
+            from_bank = select_column(
+                "Sender bank (optional)",
+                columns,
+                "from_bank"
+            )
+
+            to_bank = select_column(
+                "Receiver bank (optional)",
+                columns,
+                "to_bank"
+            )
+
+    mapping = {
+        "Amount Received": amount_received,
+        "Amount Paid": amount_paid,
+        "Payment Format": payment_format,
+        "Payment Currency": payment_currency,
+        "Receiving Currency": receiving_currency,
+        "Timestamp": timestamp,
+        "Transaction Hour": transaction_hour,
+        "Transaction Day": transaction_day,
+        "Sender Account": sender_account,
+        "Receiver Account": receiver_account,
+        "From Bank": from_bank,
+        "To Bank": to_bank
+    }
+
+    required_mappings = [
+        "Amount Received",
+        "Amount Paid"
+    ]
+
+    missing_mappings = [
+        name for name in required_mappings
+        if mapping[name] is None
+    ]
+
+    if missing_mappings:
+        st.warning(
+            "Please map the following required fields: "
+            + ", ".join(missing_mappings)
+        )
+        st.stop()
+
+    missing_categories = [
+        name for name in [
+            "Payment Format",
+            "Payment Currency",
+            "Receiving Currency"
+        ]
+        if mapping[name] is None
+    ]
+
+    if missing_categories:
+        st.warning(
+            "Some categorical features are missing. "
+            "They will be filled with 'Unknown'. "
+            "Predictions may be less reliable."
+        )
+
+    if not transaction_hour and not transaction_day and not timestamp:
+        st.warning(
+            "No transaction time information was mapped. "
+            "The model will use zero for both time features."
+        )
+
+    if (not transaction_hour or not transaction_day) and not timestamp:
+        st.warning(
+            "At least one time feature is unavailable. "
+            "The missing feature will be set to zero."
+        )
+
+    if mapping["Payment Format"] is None:
+        raw["Unknown Payment Format"] = "Unknown"
+        mapping["Payment Format"] = "Unknown Payment Format"
+
+    if mapping["Payment Currency"] is None:
+        raw["Unknown Payment Currency"] = "Unknown"
+        mapping["Payment Currency"] = "Unknown Payment Currency"
+
+    if mapping["Receiving Currency"] is None:
+        raw["Unknown Receiving Currency"] = "Unknown"
+        mapping["Receiving Currency"] = "Unknown Receiving Currency"
+
+    try:
+        prepared = prepare_transactions(raw, mapping)
+    except Exception as error:
+        st.error(f"Unable to prepare the dataset: {error}")
+        st.stop()
+
+    threshold = st.sidebar.slider(
+        "Alert threshold",
+        min_value=0.50,
+        max_value=0.999,
+        value=0.99,
+        step=0.001
+    )
+
+    st.sidebar.caption(
+        "The threshold determines which transactions are flagged for review."
+    )
+
+    try:
+        with st.spinner("Analysing transactions..."):
+            results = analyse_transactions(
+                raw,
+                prepared,
+                model,
+                preprocessor,
+                threshold
+            )
+    except Exception as error:
+        st.error(f"Transaction analysis failed: {error}")
+        st.stop()
+
+    alerts = results[
+        results["Alert Status"] == "Flagged"
+    ].copy()
+
+    profiles = create_customer_profiles(
+        results,
+        mapping
+    )
+
+    st.sidebar.divider()
+
+    page = st.sidebar.radio(
+        "Navigation",
+        [
+            "Overview",
+            "Customer Profiling",
+            "Transaction Monitoring",
+            "Network Analysis",
+            "Model Information"
+        ]
+    )
+
+    if page == "Overview":
+        st.header("Dashboard Overview")
+
+        first, second, third = st.columns(3)
+
+        first.metric(
+            "Transactions Analysed",
+            f"{len(results):,}"
+        )
+
+        second.metric(
+            "Flagged Transactions",
+            f"{len(alerts):,}"
+        )
+
+        third.metric(
+            "Alert Rate",
+            f"{len(alerts) / len(results) * 100:.2f}%"
+        )
+
+        st.subheader("Transaction Activity")
+
+        if timestamp:
+            dates = pd.to_datetime(
+                results[timestamp],
+                errors="coerce"
+            ).dt.date
+
+            daily = dates.value_counts().sort_index()
+
+            st.line_chart(daily)
+
+        st.subheader("Payment Method Distribution")
+
+        if mapping["Payment Format"]:
+            payment_counts = (
+                results[mapping["Payment Format"]]
+                .fillna("Unknown")
+                .value_counts()
+            )
+
+            st.bar_chart(payment_counts)
+
+        st.subheader("Highest Risk Transactions")
+
+        if not alerts.empty:
+            st.dataframe(
+                alerts.nlargest(20, "Risk Score"),
+                use_container_width=True
+            )
+        else:
+            st.info("No transactions were flagged at this threshold.")
+
+    elif page == "Customer Profiling":
+        st.header("Customer Activity Profiling")
+
+        if profiles.empty:
+            st.warning(
+                "Map both sender and receiver account columns "
+                "to enable customer profiling."
+            )
+        else:
+            st.write(
+                "Accounts are ranked by their incoming and outgoing "
+                "transaction activity. High activity alone does not "
+                "establish suspicious behaviour."
+            )
+
+            st.metric(
+                "Accounts Identified",
+                f"{len(profiles):,}"
+            )
+
+            st.dataframe(
+                profiles.head(1000),
+                use_container_width=True
+            )
+
+    elif page == "Transaction Monitoring":
+        st.header("Transaction Monitoring")
+
+        if alerts.empty:
+            st.info("No transactions were flagged at this threshold.")
+        else:
+            st.metric(
+                "Transactions Requiring Review",
+                f"{len(alerts):,}"
+            )
+
+            if mapping["Payment Format"]:
+                payment_options = [
+                    "All"
+                ] + sorted(
+                    alerts[mapping["Payment Format"]]
+                    .dropna()
+                    .astype(str)
+                    .unique()
+                    .tolist()
+                )
+
+                selected_payment = st.selectbox(
+                    "Filter by payment method",
+                    payment_options
+                )
+
+                filtered = alerts.copy()
+
+                if selected_payment != "All":
+                    filtered = filtered[
+                        filtered[mapping["Payment Format"]].astype(str)
+                        == selected_payment
+                    ]
+            else:
+                filtered = alerts.copy()
+
+            st.dataframe(
+                filtered.sort_values(
+                    "Risk Score",
+                    ascending=False
+                ),
+                use_container_width=True
+            )
+
+            csv_data = filtered.to_csv(
+                index=False
+            ).encode("utf-8")
+
+            st.download_button(
+                "Download flagged transactions",
+                data=csv_data,
+                file_name="sentinel_aml_alerts.csv",
+                mime="text/csv"
+            )
+
+    elif page == "Network Analysis":
+        st.header("Suspicious Account Network")
+
+        if alerts.empty:
+            st.info(
+                "No flagged transactions are available for network analysis."
+            )
+        elif not sender_account or not receiver_account:
+            st.warning(
+                "Map sender and receiver account columns "
+                "to enable network analysis."
+            )
+        else:
+            graph, connections = create_network_graph(
+                alerts,
+                mapping
+            )
+
+            st.subheader("Account Connections")
+
+            st.write(
+                "The graph displays the most frequent connections "
+                "among flagged transactions. These connections "
+                "are indicators for investigation, not proof of wrongdoing."
+            )
+
+            if graph:
+                st.graphviz_chart(graph)
+
+            st.subheader("Connection Details")
+
+            st.dataframe(
+                connections.head(100),
+                use_container_width=True
+            )
+
+    elif page == "Model Information":
+        st.header("Model Information")
+
+        st.write(
+            "Sentinel AML currently uses an XGBoost classifier "
+            "trained on the IBM synthetic AML transaction dataset."
+        )
+
+        st.subheader("Original Evaluation Results")
+
+        st.caption(
+            "These metrics come from the original IBM dataset evaluation "
+            "at a threshold of 0.99. They are not measurements of "
+            "performance on newly uploaded datasets."
+        )
+
+        metrics = {
+            "Precision": 0.6552,
+            "Recall": 0.1469,
+            "F1 Score": 0.2399,
+            "PR-AUC": 0.2256,
+            "ROC-AUC": 0.93
+        }
+
+        metric_columns = st.columns(5)
+
+        for column, (name, value) in zip(
+            metric_columns,
+            metrics.items()
+        ):
+            column.metric(name, f"{value:.4f}")
+
+        st.subheader("Original Confusion Matrix")
+
+        matrix = pd.DataFrame(
+            [
+                [1014554, 80],
+                [883, 152]
+            ],
+            index=[
+                "Actual: Legitimate",
+                "Actual: Laundering"
+            ],
+            columns=[
+                "Predicted: Legitimate",
+                "Predicted: Laundering"
+            ]
+        )
+
+        st.dataframe(
+            matrix,
+            use_container_width=True
+        )
+
+        st.subheader("Model Limitations")
+
+        st.write(
+            "- The original training data is synthetic and does not represent actual bank records."
+        )
+
+        st.write(
+            "- The original model has relatively low recall and misses many known laundering transactions."
+        )
+
+        st.write(
+            "- New datasets may have different transaction patterns and distributions."
+        )
+
+        st.write(
+            "- Predictions on new datasets require separate validation."
+        )
+
+        st.write(
+            "- Transaction amounts in different currencies must not be compared without appropriate conversion."
+        )
+
+        st.write(
+            "- A flagged transaction is an alert for human investigation, not proof of criminal activity."
+        )
+
+        st.write(
+            "- The system does not automatically determine whether a suspicious transaction should be reported."
+        )
+
+    st.sidebar.divider()
+
+    st.sidebar.caption(
+        "Sentinel AML | Analytical decision-support prototype"
     )
 
 
-st.divider()
-
-st.caption(
-    "Sentinel AML | Machine learning-assisted financial crime monitoring"
-)
+if __name__ == "__main__":
+    main()
