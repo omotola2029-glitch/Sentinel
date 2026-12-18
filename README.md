@@ -83,10 +83,9 @@ Project Structure
 Sentinel_AML/
 ├── app.py
 ├── requirements.txt
-└── models/
-    ├── README.md
-    ├── xgboost_model.pkl
-    └── preprocessor.pkl
+├── README.md
+├── xgboost_model.pkl
+└── preprocessor.pkl
 
 Future Improvements
 
